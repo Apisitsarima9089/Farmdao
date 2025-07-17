@@ -11,17 +11,34 @@
 (define-constant ERR_ORDER_CLOSED (err u109))
 (define-constant ERR_SALE_NOT_FOUND (err u110))
 (define-constant ERR_INSUFFICIENT_STOCK (err u111))
+(define-constant ERR_INVALID_REPUTATION_DECAY (err u112))
+(define-constant ERR_REPUTATION_COOLDOWN (err u113))
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-order-id uint u1)
 (define-data-var next-sale-id uint u1)
 (define-data-var dao-treasury uint u0)
+(define-data-var reputation-decay-rate uint u10)
+(define-data-var reputation-bonus-multiplier uint u150)
 
 (define-map members principal 
   {
     stake: uint,
     joined-at: uint,
     voting-power: uint
+  }
+)
+
+(define-map member-reputation principal
+  {
+    reputation-score: uint,
+    proposals-created: uint,
+    votes-cast: uint,
+    orders-participated: uint,
+    last-activity: uint,
+    activity-streak: uint,
+    total-contributions: uint,
+    reputation-multiplier: uint
   }
 )
 
@@ -82,6 +99,16 @@
       joined-at: stacks-block-height,
       voting-power: stake-amount
     })
+    (map-set member-reputation tx-sender {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: stacks-block-height,
+      activity-streak: u1,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    })
     (ok true)
   )
 )
@@ -120,6 +147,7 @@
       executed: false
     })
     (var-set next-proposal-id (+ proposal-id u1))
+    (unwrap-panic (update-member-activity tx-sender "proposal" u20))
     (ok proposal-id)
   )
 )
@@ -129,14 +157,16 @@
     (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
     (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
     (vote-key {proposal-id: proposal-id, voter: tx-sender})
+    (dynamic-voting-power (calculate-dynamic-voting-power tx-sender))
   )
     (asserts! (< stacks-block-height (get expires-at proposal)) ERR_PROPOSAL_EXPIRED)
     (asserts! (is-none (map-get? proposal-votes vote-key)) ERR_ALREADY_VOTED)
     (map-set proposal-votes vote-key true)
     (if vote-for
-      (map-set proposals proposal-id (merge proposal {votes-for: (+ (get votes-for proposal) (get voting-power member-data))}))
-      (map-set proposals proposal-id (merge proposal {votes-against: (+ (get votes-against proposal) (get voting-power member-data))}))
+      (map-set proposals proposal-id (merge proposal {votes-for: (+ (get votes-for proposal) dynamic-voting-power)}))
+      (map-set proposals proposal-id (merge proposal {votes-against: (+ (get votes-against proposal) dynamic-voting-power)}))
     )
+    (unwrap-panic (update-member-activity tx-sender "vote" u10))
     (ok true)
   )
 )
@@ -204,6 +234,7 @@
       (map-set collective-orders order-id (merge order {status: "completed"}))
       true
     )
+    (unwrap-panic (update-member-activity tx-sender "order" u5))
     (ok true)
   )
 )
@@ -247,6 +278,158 @@
   )
 )
 
+(define-private (min-uint (a uint) (b uint))
+  (if (< a b) a b)
+)
+
+(define-private (max-uint (a uint) (b uint))
+  (if (> a b) a b)
+)
+
+(define-private (update-member-activity (member principal) (activity-type (string-ascii 20)) (points uint))
+  (let (
+    (current-rep (default-to {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: u0,
+      activity-streak: u0,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    } (map-get? member-reputation member)))
+    (time-diff (- stacks-block-height (get last-activity current-rep)))
+    (streak-bonus (if (< time-diff u144) (+ (get activity-streak current-rep) u1) u1))
+    (new-score (+ (get reputation-score current-rep) points))
+    (new-multiplier (calculate-reputation-multiplier member streak-bonus))
+  )
+    (map-set member-reputation member {
+      reputation-score: new-score,
+      proposals-created: (if (is-eq activity-type "proposal") (+ (get proposals-created current-rep) u1) (get proposals-created current-rep)),
+      votes-cast: (if (is-eq activity-type "vote") (+ (get votes-cast current-rep) u1) (get votes-cast current-rep)),
+      orders-participated: (if (is-eq activity-type "order") (+ (get orders-participated current-rep) u1) (get orders-participated current-rep)),
+      last-activity: stacks-block-height,
+      activity-streak: streak-bonus,
+      total-contributions: (+ (get total-contributions current-rep) points),
+      reputation-multiplier: new-multiplier
+    })
+    (ok true)
+  )
+)
+
+(define-private (calculate-reputation-multiplier (member principal) (streak uint))
+  (let (
+    (base-multiplier u100)
+    (streak-bonus (if (> streak u10) u50 (/ (* streak u5) u1)))
+    (activity-bonus (get-activity-bonus member))
+  )
+    (min-uint (+ base-multiplier streak-bonus activity-bonus) u200)
+  )
+)
+
+(define-private (get-activity-bonus (member principal))
+  (let (
+    (rep-data (default-to {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: u0,
+      activity-streak: u0,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    } (map-get? member-reputation member)))
+    (proposal-bonus (min-uint (* (get proposals-created rep-data) u5) u30))
+    (vote-bonus (min-uint (* (get votes-cast rep-data) u2) u20))
+    (order-bonus (min-uint (* (get orders-participated rep-data) u3) u25))
+  )
+    (+ proposal-bonus vote-bonus order-bonus)
+  )
+)
+
+(define-private (apply-reputation-decay (member principal))
+  (let (
+    (current-rep (default-to {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: u0,
+      activity-streak: u0,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    } (map-get? member-reputation member)))
+    (time-diff (- stacks-block-height (get last-activity current-rep)))
+    (decay-amount (/ (* (get reputation-score current-rep) (var-get reputation-decay-rate)) u100))
+    (new-score (if (> time-diff u1440) (max-uint (- (get reputation-score current-rep) decay-amount) u50) (get reputation-score current-rep)))
+  )
+    (if (> time-diff u1440)
+      (map-set member-reputation member (merge current-rep {
+        reputation-score: new-score,
+        activity-streak: u0,
+        reputation-multiplier: u100
+      }))
+      true
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-reputation-settings (decay-rate uint) (bonus-multiplier uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= decay-rate u50) ERR_INVALID_REPUTATION_DECAY)
+    (asserts! (<= bonus-multiplier u300) ERR_INVALID_REPUTATION_DECAY)
+    (var-set reputation-decay-rate decay-rate)
+    (var-set reputation-bonus-multiplier bonus-multiplier)
+    (ok true)
+  )
+)
+
+(define-public (claim-reputation-bonus)
+  (let (
+    (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (rep-data (default-to {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: u0,
+      activity-streak: u0,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    } (map-get? member-reputation tx-sender)))
+    (time-since-last (- stacks-block-height (get last-activity rep-data)))
+    (bonus-amount (/ (* (get reputation-score rep-data) (var-get reputation-bonus-multiplier)) u10000))
+  )
+    (asserts! (> time-since-last u1440) ERR_REPUTATION_COOLDOWN)
+    (asserts! (> (get activity-streak rep-data) u5) ERR_NOT_AUTHORIZED)
+    (unwrap-panic (as-contract (stx-transfer? bonus-amount tx-sender tx-sender)))
+    (unwrap-panic (update-member-activity tx-sender "bonus" u0))
+    (ok bonus-amount)
+  )
+)
+
+(define-read-only (calculate-dynamic-voting-power (member principal))
+  (let (
+    (member-data (default-to {stake: u0, joined-at: u0, voting-power: u0} (map-get? members member)))
+    (rep-data (default-to {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: u0,
+      activity-streak: u0,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    } (map-get? member-reputation member)))
+    (base-power (get voting-power member-data))
+    (reputation-modifier (/ (* base-power (get reputation-multiplier rep-data)) u100))
+  )
+    (+ base-power reputation-modifier)
+  )
+)
+
 (define-read-only (get-member (member principal))
   (map-get? members member)
 )
@@ -277,4 +460,39 @@
 
 (define-read-only (has-voted (proposal-id uint) (voter principal))
   (is-some (map-get? proposal-votes {proposal-id: proposal-id, voter: voter}))
+)
+
+(define-read-only (get-member-reputation (member principal))
+  (map-get? member-reputation member)
+)
+
+(define-read-only (get-reputation-settings)
+  {
+    decay-rate: (var-get reputation-decay-rate),
+    bonus-multiplier: (var-get reputation-bonus-multiplier)
+  }
+)
+
+(define-read-only (get-member-activity-summary (member principal))
+  (let (
+    (rep-data (default-to {
+      reputation-score: u100,
+      proposals-created: u0,
+      votes-cast: u0,
+      orders-participated: u0,
+      last-activity: u0,
+      activity-streak: u0,
+      total-contributions: u0,
+      reputation-multiplier: u100
+    } (map-get? member-reputation member)))
+    (dynamic-power (calculate-dynamic-voting-power member))
+  )
+    {
+      reputation-score: (get reputation-score rep-data),
+      activity-streak: (get activity-streak rep-data),
+      total-contributions: (get total-contributions rep-data),
+      dynamic-voting-power: dynamic-power,
+      reputation-multiplier: (get reputation-multiplier rep-data)
+    }
+  )
 )
