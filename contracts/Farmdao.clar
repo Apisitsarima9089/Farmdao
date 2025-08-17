@@ -13,6 +13,12 @@
 (define-constant ERR_INSUFFICIENT_STOCK (err u111))
 (define-constant ERR_INVALID_REPUTATION_DECAY (err u112))
 (define-constant ERR_REPUTATION_COOLDOWN (err u113))
+(define-constant ERR_RESOURCE_NOT_FOUND (err u114))
+(define-constant ERR_RESOURCE_NOT_AVAILABLE (err u115))
+(define-constant ERR_INSUFFICIENT_DEPOSIT (err u116))
+(define-constant ERR_NOT_BORROWER (err u117))
+(define-constant ERR_RESOURCE_OVERDUE (err u118))
+(define-constant ERR_RESOURCE_ALREADY_RETURNED (err u119))
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-order-id uint u1)
@@ -20,6 +26,8 @@
 (define-data-var dao-treasury uint u0)
 (define-data-var reputation-decay-rate uint u10)
 (define-data-var reputation-bonus-multiplier uint u150)
+(define-data-var next-resource-id uint u1)
+(define-data-var resource-sharing-fee uint u5)
 
 (define-map members principal 
   {
@@ -85,6 +93,44 @@
 )
 
 (define-map sale-purchases {sale-id: uint, buyer: principal} uint)
+
+(define-map shared-resources uint
+  {
+    owner: principal,
+    name: (string-ascii 100),
+    description: (string-ascii 300),
+    category: (string-ascii 50),
+    daily-rate: uint,
+    deposit-required: uint,
+    available: bool,
+    condition: (string-ascii 20),
+    location: (string-ascii 100),
+    created-at: uint
+  }
+)
+
+(define-map resource-loans uint
+  {
+    resource-id: uint,
+    borrower: principal,
+    start-date: uint,
+    end-date: uint,
+    daily-rate: uint,
+    deposit-paid: uint,
+    total-cost: uint,
+    returned: bool,
+    condition-on-return: (string-ascii 20),
+    late-fee-paid: uint
+  }
+)
+
+(define-map resource-reviews {resource-id: uint, reviewer: principal}
+  {
+    rating: uint,
+    review: (string-ascii 200),
+    created-at: uint
+  }
+)
 
 (define-public (join-dao (stake-amount uint))
   (let (
@@ -273,6 +319,136 @@
     (map-set sale-purchases purchase-key (+ current-purchases quantity))
     (map-set farm-sales sale-id (merge sale {
       available: (- (get available sale) quantity)
+    }))
+    (ok true)
+  )
+)
+
+(define-public (list-resource (name (string-ascii 100)) (description (string-ascii 300)) (category (string-ascii 50)) (daily-rate uint) (deposit-required uint) (condition (string-ascii 20)) (location (string-ascii 100)))
+  (let (
+    (resource-id (var-get next-resource-id))
+    (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+  )
+    (asserts! (> daily-rate u0) ERR_INVALID_AMOUNT)
+    (asserts! (> deposit-required u0) ERR_INVALID_AMOUNT)
+    (map-set shared-resources resource-id {
+      owner: tx-sender,
+      name: name,
+      description: description,
+      category: category,
+      daily-rate: daily-rate,
+      deposit-required: deposit-required,
+      available: true,
+      condition: condition,
+      location: location,
+      created-at: stacks-block-height
+    })
+    (var-set next-resource-id (+ resource-id u1))
+    (unwrap-panic (update-member-activity tx-sender "resource" u15))
+    (ok resource-id)
+  )
+)
+
+(define-public (borrow-resource (resource-id uint) (days uint))
+  (let (
+    (resource (unwrap! (map-get? shared-resources resource-id) ERR_RESOURCE_NOT_FOUND))
+    (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (loan-id resource-id)
+    (total-rental-cost (* (get daily-rate resource) days))
+    (total-cost (+ total-rental-cost (get deposit-required resource)))
+    (sharing-fee (/ (* total-rental-cost (var-get resource-sharing-fee)) u100))
+    (end-date (+ stacks-block-height (* days u144)))
+  )
+    (asserts! (get available resource) ERR_RESOURCE_NOT_AVAILABLE)
+    (asserts! (not (is-eq tx-sender (get owner resource))) ERR_NOT_AUTHORIZED)
+    (asserts! (> days u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= days u30) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? total-cost tx-sender (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? (- total-rental-cost sharing-fee) tx-sender (get owner resource))))
+    (var-set dao-treasury (+ (var-get dao-treasury) sharing-fee))
+    (map-set shared-resources resource-id (merge resource {available: false}))
+    (map-set resource-loans loan-id {
+      resource-id: resource-id,
+      borrower: tx-sender,
+      start-date: stacks-block-height,
+      end-date: end-date,
+      daily-rate: (get daily-rate resource),
+      deposit-paid: (get deposit-required resource),
+      total-cost: total-cost,
+      returned: false,
+      condition-on-return: "pending",
+      late-fee-paid: u0
+    })
+    (unwrap-panic (update-member-activity tx-sender "borrow" u10))
+    (ok loan-id)
+  )
+)
+
+(define-public (return-resource (loan-id uint) (condition-returned (string-ascii 20)))
+  (let (
+    (loan (unwrap! (map-get? resource-loans loan-id) ERR_RESOURCE_NOT_FOUND))
+    (resource (unwrap! (map-get? shared-resources (get resource-id loan)) ERR_RESOURCE_NOT_FOUND))
+    (days-overdue (if (> stacks-block-height (get end-date loan)) (/ (- stacks-block-height (get end-date loan)) u144) u0))
+    (late-fee (if (> days-overdue u0) (* days-overdue (get daily-rate loan)) u0))
+    (deposit-return (if (> late-fee u0) (max-uint (- (get deposit-paid loan) late-fee) u0) (get deposit-paid loan)))
+  )
+    (asserts! (is-eq tx-sender (get borrower loan)) ERR_NOT_BORROWER)
+    (asserts! (not (get returned loan)) ERR_RESOURCE_ALREADY_RETURNED)
+    (if (> late-fee u0)
+      (try! (stx-transfer? late-fee tx-sender (get owner resource)))
+      true
+    )
+    (try! (as-contract (stx-transfer? deposit-return tx-sender tx-sender)))
+    (map-set resource-loans loan-id (merge loan {
+      returned: true,
+      condition-on-return: condition-returned,
+      late-fee-paid: late-fee
+    }))
+    (map-set shared-resources (get resource-id loan) (merge resource {available: true}))
+    (unwrap-panic (update-member-activity tx-sender "return" u5))
+    (ok deposit-return)
+  )
+)
+
+(define-public (review-resource (resource-id uint) (rating uint) (review (string-ascii 200)))
+  (let (
+    (resource (unwrap! (map-get? shared-resources resource-id) ERR_RESOURCE_NOT_FOUND))
+    (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (review-key {resource-id: resource-id, reviewer: tx-sender})
+  )
+    (asserts! (<= rating u5) ERR_INVALID_AMOUNT)
+    (asserts! (> rating u0) ERR_INVALID_AMOUNT)
+    (map-set resource-reviews review-key {
+      rating: rating,
+      review: review,
+      created-at: stacks-block-height
+    })
+    (unwrap-panic (update-member-activity tx-sender "review" u3))
+    (ok true)
+  )
+)
+
+(define-public (update-resource-availability (resource-id uint) (available bool))
+  (let (
+    (resource (unwrap! (map-get? shared-resources resource-id) ERR_RESOURCE_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner resource)) ERR_NOT_AUTHORIZED)
+    (map-set shared-resources resource-id (merge resource {available: available}))
+    (ok true)
+  )
+)
+
+(define-public (update-resource-pricing (resource-id uint) (new-daily-rate uint) (new-deposit uint))
+  (let (
+    (resource (unwrap! (map-get? shared-resources resource-id) ERR_RESOURCE_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner resource)) ERR_NOT_AUTHORIZED)
+    (asserts! (get available resource) ERR_RESOURCE_NOT_AVAILABLE)
+    (asserts! (> new-daily-rate u0) ERR_INVALID_AMOUNT)
+    (asserts! (> new-deposit u0) ERR_INVALID_AMOUNT)
+    (map-set shared-resources resource-id (merge resource {
+      daily-rate: new-daily-rate,
+      deposit-required: new-deposit
     }))
     (ok true)
   )
@@ -496,3 +672,61 @@
     }
   )
 )
+
+(define-read-only (get-shared-resource (resource-id uint))
+  (map-get? shared-resources resource-id)
+)
+
+(define-read-only (get-resource-loan (loan-id uint))
+  (map-get? resource-loans loan-id)
+)
+
+(define-read-only (get-resource-review (resource-id uint) (reviewer principal))
+  (map-get? resource-reviews {resource-id: resource-id, reviewer: reviewer})
+)
+
+(define-read-only (get-resource-sharing-settings)
+  {
+    next-resource-id: (var-get next-resource-id),
+    sharing-fee-percentage: (var-get resource-sharing-fee)
+  }
+)
+
+(define-read-only (calculate-resource-earnings (resource-id uint))
+  (match (map-get? shared-resources resource-id)
+    resource-data (let (
+      (daily-rate (get daily-rate resource-data))
+      (sharing-fee-rate (var-get resource-sharing-fee))
+      (net-daily-rate (- daily-rate (/ (* daily-rate sharing-fee-rate) u100)))
+    ) 
+    (some {
+      gross-daily-rate: daily-rate,
+      net-daily-rate: net-daily-rate,
+      sharing-fee-per-day: (/ (* daily-rate sharing-fee-rate) u100)
+    }))
+    none
+  )
+)
+
+(define-read-only (check-resource-availability (resource-id uint))
+  (match (map-get? shared-resources resource-id)
+    resource-data {
+      exists: true,
+      available: (get available resource-data),
+      owner: (get owner resource-data),
+      daily-rate: (get daily-rate resource-data),
+      deposit-required: (get deposit-required resource-data)
+    }
+    {
+      exists: false,
+      available: false,
+      owner: 'SP000000000000000000002Q6VF78,
+      daily-rate: u0,
+      deposit-required: u0
+    }
+  )
+)
+
+
+
+
